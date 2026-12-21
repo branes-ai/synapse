@@ -169,6 +169,7 @@ TEST_CASE("graph_session_space: a device session moves inputs and outputs by one
     session<emulated_device> dev{fg.g};
     REQUIRE(emulated::device_allocs.size() == 2);
     const std::size_t after_construction = emulated::copies;
+    const std::size_t bytes_before = emulated::bytes_copied;
 
     const auto x = input(d, 2);
     dev.write(fg.x, x);
@@ -176,7 +177,7 @@ TEST_CASE("graph_session_space: a device session moves inputs and outputs by one
     std::vector<float> back(d);
     dev.read(fg.x, back);
     CHECK(emulated::copies == after_construction + 2);
-    CHECK(emulated::bytes_copied >= 2 * d * sizeof(float));
+    CHECK(emulated::bytes_copied - bytes_before == 2 * d * sizeof(float));  // exactly the tensor, twice
     CHECK(bit_equal(back, x));
 
     // The bytes landed at the tensor's planned offset in the arena.
