@@ -402,8 +402,12 @@ inline void unfold_patches(const clip_config& c, std::span<const float> image, s
 /// cannot happen for a session of model.graph.
 ///   Pre: s runs model.graph; image.size() == 3 * image_size^2;
 ///        out.size() == n_tokens * n_embd_text.
-[[nodiscard]] inline bool
-encode(graph::session& s, const clip_model& m, std::span<const float> image, std::span<float> out) noexcept {
+/// A session in any host-accessible memory space (graph::session<>, or a
+/// backend's shared or pinned memory) runs it in place.
+template <typename Space>
+    requires graph::session<Space>::host_accessible
+[[nodiscard]] bool
+encode(graph::session<Space>& s, const clip_model& m, std::span<const float> image, std::span<float> out) noexcept {
     const clip_config& c = m.config;
     assert(out.size() == c.n_tokens() * c.n_embd_text);  // Pre
     unfold_patches(c, image, s.tensor(m.patches));
