@@ -14,6 +14,7 @@
 //   - A device session refuses a graph with a host-only node.
 
 #include <branes/synapse/graph/session.hpp>
+#include <branes/synapse/models/clip.hpp>
 
 #include "../support/emulated_runtime.hpp"
 #include "../support/random_weights.hpp"
@@ -78,6 +79,14 @@ static_assert(session<device>::gpu && session<device>::runnable && !session<devi
 // A GPU run can throw what the backend throws; a host run cannot.
 static_assert(!noexcept(std::declval<session<shared>&>().run()));
 static_assert(noexcept(std::declval<session<>&>().run()));
+// So is a model's run through it: CLIP's encode does not terminate on a GPU error.
+template <typename S>
+constexpr bool encode_noexcept = noexcept(models::encode(std::declval<S&>(),
+                                                         std::declval<const models::clip_model&>(),
+                                                         std::span<const float>{},
+                                                         std::span<float>{}));
+static_assert(!encode_noexcept<session<shared>>);
+static_assert(encode_noexcept<session<>>);
 
 bool gpu_present() {
     if (rt::available()) {

@@ -403,11 +403,14 @@ inline void unfold_patches(const clip_config& c, std::span<const float> image, s
 ///   Pre: s runs model.graph; image.size() == 3 * image_size^2;
 ///        out.size() == n_tokens * n_embd_text.
 /// A session in any host-accessible memory space (graph::session<>, or a
-/// backend's shared or pinned memory) runs it in place.
+/// backend's shared or pinned memory) runs it in place. In a GPU session
+/// (graph::session<Space>::gpu) it throws what run_rows() throws on a GPU
+/// error; otherwise it cannot throw.
 template <typename Space>
     requires graph::session<Space>::host_accessible
 [[nodiscard]] bool
-encode(graph::session<Space>& s, const clip_model& m, std::span<const float> image, std::span<float> out) noexcept {
+encode(graph::session<Space>& s, const clip_model& m, std::span<const float> image, std::span<float> out) noexcept(
+    !graph::session<Space>::gpu) {
     const clip_config& c = m.config;
     assert(out.size() == c.n_tokens() * c.n_embd_text);  // Pre
     unfold_patches(c, image, s.tensor(m.patches));
