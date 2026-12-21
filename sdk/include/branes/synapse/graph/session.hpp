@@ -322,18 +322,18 @@ private:
         std::vector<std::size_t> offset;
         offset.reserve(g.states().size() + 1);
         std::size_t total = 0;
-        for (const state_desc& d : g.states()) {
+        for (const state_desc& desc : g.states()) {
             offset.push_back(total);
-            total += detail::align_up(d.bytes);
+            total += detail::align_up(desc.bytes);
         }
         offset.push_back(total);
         return offset;
     }
 
     kernels::kv_layer cache(state_id c) noexcept {
-        const state_desc& d = graph_->states()[c];
+        const state_desc& desc = graph_->states()[c];
         auto* k = reinterpret_cast<std::uint16_t*>(states_.host() + state_offset_[c]);
-        return {k, k + d.max_ctx * d.n_kv_heads * d.head_dim, d.max_ctx, d.n_kv_heads, d.head_dim};
+        return {k, k + desc.max_ctx * desc.n_kv_heads * desc.head_dim, desc.max_ctx, desc.n_kv_heads, desc.head_dim};
     }
 
     std::span<std::byte> bytes(tensor_id t) noexcept {
@@ -342,8 +342,8 @@ private:
 
     /// Rows of t this run uses: n / row_div if batched, else 1.
     std::size_t rows(tensor_id t) const noexcept {
-        const tensor_desc& d = graph_->tensors()[t];
-        return d.batched ? n_ / d.row_div : 1;
+        const tensor_desc& desc = graph_->tensors()[t];
+        return desc.batched ? n_ / desc.row_div : 1;
     }
     /// The rows of t this run uses.
     std::span<float> active(tensor_id t) noexcept {
