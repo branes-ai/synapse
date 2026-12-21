@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0](https://github.com/branes-ai/synapse/compare/v0.15.12...v0.16.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **graph:** session is a class template. `session s{g}` compiles unchanged (class template argument deduction), but a use of the type name needs `session<>`: `void f(graph::session<>&)`, or `std::is_constructible_v<session<>, const compute_graph&>`.
+
+### Features
+
+* **graph:** the session's arena and KV caches in a backend's shared or device memory ([#102](https://github.com/branes-ai/synapse/issues/102)) ([8331686](https://github.com/branes-ai/synapse/commit/833168675725818f8d3c4c0b63092dbf5293b9d7))
+
 ## [0.15.12](https://github.com/branes-ai/synapse/compare/v0.15.11...v0.15.12) (2026-11-05)
 
 
