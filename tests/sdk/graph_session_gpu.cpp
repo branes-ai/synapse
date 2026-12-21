@@ -81,10 +81,8 @@ static_assert(!noexcept(std::declval<session<shared>&>().run()));
 static_assert(noexcept(std::declval<session<>&>().run()));
 // So is a model's run through it: CLIP's encode does not terminate on a GPU error.
 template <typename S>
-constexpr bool encode_noexcept = noexcept(models::encode(std::declval<S&>(),
-                                                         std::declval<const models::clip_model&>(),
-                                                         std::span<const float>{},
-                                                         std::span<float>{}));
+constexpr bool encode_noexcept = noexcept(models::encode(
+    std::declval<S&>(), std::declval<const models::clip_model&>(), std::span<const float>{}, std::span<float>{}));
 static_assert(!encode_noexcept<session<shared>>);
 static_assert(encode_noexcept<session<>>);
 
@@ -96,7 +94,7 @@ bool gpu_present() {
     return false;
 }
 
-constexpr std::size_t d = 256;   // the K formats' 256-column blocks
+constexpr std::size_t d = 256;  // the K formats' 256-column blocks
 constexpr std::size_t ff = 512;
 constexpr std::size_t max_batch = 4;
 constexpr float eps = 1e-5f;
@@ -330,8 +328,7 @@ TEST_CASE("graph_session_gpu: a GPU matmul decodes each weight format exactly", 
     }
 }
 
-TEST_CASE("graph_session_gpu: quantized matmuls run on the GPU between host-only nodes",
-          "[graph][session][gpu]") {
+TEST_CASE("graph_session_gpu: quantized matmuls run on the GPU between host-only nodes", "[graph][session][gpu]") {
     if (!gpu_present()) {
         SKIP(rt::name << ": no GPU");
     }

@@ -408,9 +408,10 @@ inline void unfold_patches(const clip_config& c, std::span<const float> image, s
 /// error; otherwise it cannot throw.
 template <typename Space>
     requires graph::session<Space>::host_accessible
-[[nodiscard]] bool
-encode(graph::session<Space>& s, const clip_model& m, std::span<const float> image, std::span<float> out) noexcept(
-    !graph::session<Space>::gpu) {
+[[nodiscard]] bool encode(graph::session<Space>& s,
+                          const clip_model& m,
+                          std::span<const float> image,
+                          std::span<float> out) noexcept(!graph::session<Space>::gpu) {
     const clip_config& c = m.config;
     assert(out.size() == c.n_tokens() * c.n_embd_text);  // Pre
     unfold_patches(c, image, s.tensor(m.patches));

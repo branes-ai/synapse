@@ -104,8 +104,8 @@ inline constexpr bool gpu_space_v = [] {
 /// The handle of the same storage as h, for elements of type U. A pointer is
 /// cast; a buffer handle (Metal, Vulkan) keeps its buffer and byte offset.
 template <typename Space, typename U, typename T>
-typename mtl::detail::handle_traits<Space, U>::handle_type retype(
-    typename mtl::detail::handle_traits<Space, T>::handle_type h) noexcept {
+typename mtl::detail::handle_traits<Space, U>::handle_type
+retype(typename mtl::detail::handle_traits<Space, T>::handle_type h) noexcept {
     using HU = typename mtl::detail::handle_traits<Space, U>::handle_type;
     if constexpr (std::is_pointer_v<HU>) {
         return reinterpret_cast<HU>(h);
@@ -146,8 +146,8 @@ using gpu_weights = std::variant<std::monostate,
 template <typename Space>
 struct gpu_node {
     bool on_gpu = false;
-    gpu_weights<Space> w;    ///< matmul
-    gpu_vector<Space> first;  ///< add_bias: the bias; rms_norm and layer_norm: gamma
+    gpu_weights<Space> w;      ///< matmul
+    gpu_vector<Space> first;   ///< add_bias: the bias; rms_norm and layer_norm: gamma
     gpu_vector<Space> second;  ///< layer_norm: beta (zeros when the node has none)
 };
 
@@ -200,9 +200,23 @@ gpu_vector<Space> upload_zeros(std::size_t n) {
 
 /// The node's name, for an error message.
 inline const char* node_name(const node& nd) noexcept {
-    static constexpr const char* names[] = {
-        "matmul", "add", "add_bias", "mul", "silu", "softmax", "rms_norm", "embed", "rope", "attn_temperature",
-        "attention", "last_row", "layer_norm", "gelu", "add_rows", "self_attention", "pixel_shuffle"};
+    static constexpr const char* names[] = {"matmul",
+                                            "add",
+                                            "add_bias",
+                                            "mul",
+                                            "silu",
+                                            "softmax",
+                                            "rms_norm",
+                                            "embed",
+                                            "rope",
+                                            "attn_temperature",
+                                            "attention",
+                                            "last_row",
+                                            "layer_norm",
+                                            "gelu",
+                                            "add_rows",
+                                            "self_attention",
+                                            "pixel_shuffle"};
     static_assert(std::size(names) == std::variant_size_v<node>, "a name for every node kind");
     return names[nd.index()];
 }
@@ -234,9 +248,8 @@ std::vector<gpu_node<Space>> prepare_gpu(const compute_graph& g, bool host_acces
                                                                                : upload_row<Space>(o.beta);
                     gn.on_gpu = true;
                 } else {
-                    gn.on_gpu = std::is_same_v<O, op_add> || std::is_same_v<O, op_silu> ||
-                                std::is_same_v<O, op_gelu> || std::is_same_v<O, op_softmax> ||
-                                std::is_same_v<O, op_last_row>;
+                    gn.on_gpu = std::is_same_v<O, op_add> || std::is_same_v<O, op_silu> || std::is_same_v<O, op_gelu> ||
+                                std::is_same_v<O, op_softmax> || std::is_same_v<O, op_last_row>;
                 }
             },
             g.nodes()[i]);

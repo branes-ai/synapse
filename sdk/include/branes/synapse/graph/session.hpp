@@ -673,10 +673,10 @@ private:
     /// must not be asked to do.
     void copy_rows(tensor_id from, tensor_id to) {
         if (plan_.offset[from] != plan_.offset[to]) {
-            mtl::detail::copy_between_spaces<Space, Space, std::byte>(
-                arena_.at(plan_.offset[from]),
-                arena_.at(plan_.offset[to]),
-                rows(from) * graph_->tensors()[from].size * sizeof(float));
+            mtl::detail::copy_between_spaces<Space, Space, std::byte>(arena_.at(plan_.offset[from]),
+                                                                      arena_.at(plan_.offset[to]),
+                                                                      rows(from) * graph_->tensors()[from].size *
+                                                                          sizeof(float));
         }
     }
 
@@ -719,15 +719,13 @@ private:
         mtl::bias_add(out, g.first);
     }
     void execute_gpu(const op_silu& o, const detail::gpu_node<Space>&) {
-        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>,
-                      "silu must run on the GPU");
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>, "silu must run on the GPU");
         copy_rows(o.in, o.out);
         row_view out = rows_of(o.out);
         mtl::silu(out);
     }
     void execute_gpu(const op_gelu& o, const detail::gpu_node<Space>&) {
-        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>,
-                      "gelu must run on the GPU");
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>, "gelu must run on the GPU");
         copy_rows(o.in, o.out);
         row_view out = rows_of(o.out);
         mtl::gelu(out, mtl::gelu_approximation::tanh);
