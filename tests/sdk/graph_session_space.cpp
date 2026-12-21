@@ -161,6 +161,24 @@ TEST_CASE("graph_session_space: attention over a shared KV cache equals the host
     }
 }
 
+TEST_CASE("graph_session_space: read and write take spans that overlap the tensor", "[graph][session][space]") {
+    const ffn_weights w;
+    const auto fg = build_ffn(w);
+    const auto x = input(d, 3);
+    session s{fg.g};
+    s.write(fg.x, x);
+    s.write(fg.x, s.tensor(fg.x));  // onto itself
+    CHECK(bit_equal(s.tensor(fg.x), x));
+    // The first three floats, read one float further on: a forward copy
+    // would read what it has just written.
+    s.read(fg.x, s.tensor(fg.x).subspan(1, 3));
+    const std::span<const float> t = s.tensor(fg.x);
+    CHECK(bit_equal(t.subspan(1, 3), std::span<const float>(x).first(3)));
+    CHECK(bit_equal(t.subspan(4), std::span<const float>(x).subspan(4)));
+    s.read(fg.x, {});  // empty spans copy nothing
+    s.write(fg.x, {});
+}
+
 TEST_CASE("graph_session_space: a device session moves inputs and outputs by one copy each",
           "[graph][session][space]") {
     const ffn_weights w;

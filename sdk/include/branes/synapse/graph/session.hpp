@@ -151,7 +151,10 @@ public:
     void write(tensor_id t, std::span<const float> x) noexcept(host_accessible) {
         assert(fits(t, x.size()));  // Pre
         if constexpr (host_accessible) {
-            std::copy(x.begin(), x.end(), tensor(t).begin());
+            // memmove: x may be part of the arena itself, even of tensor t.
+            if (!x.empty()) {
+                std::memmove(tensor(t).data(), x.data(), x.size_bytes());
+            }
         } else {
             mtl::detail::copy_between_spaces<mtl::memory_space::host, Space, std::byte>(
                 reinterpret_cast<const std::byte*>(x.data()), arena_.at(plan_.offset[t]), x.size_bytes());
@@ -163,8 +166,10 @@ public:
     void read(tensor_id t, std::span<float> y) const noexcept(host_accessible) {
         assert(fits(t, y.size()));  // Pre
         if constexpr (host_accessible) {
-            const auto* p = reinterpret_cast<const float*>(arena_.host() + plan_.offset[t]);
-            std::copy(p, p + y.size(), y.begin());
+            // memmove: y may be part of the arena itself, even of tensor t.
+            if (!y.empty()) {
+                std::memmove(y.data(), arena_.host() + plan_.offset[t], y.size_bytes());
+            }
         } else {
             mtl::detail::copy_between_spaces<Space, mtl::memory_space::host, std::byte>(
                 arena_.at(plan_.offset[t]), reinterpret_cast<std::byte*>(y.data()), y.size_bytes());
@@ -270,24 +275,34 @@ private:
 
     /// Bytes owned in Space, freed by the space. Its handle may not be a
     /// pointer (a Metal or Vulkan buffer); at(i) names byte i, and host()
-    /// the first byte's address in a host-accessible space.
+    /// the first byte's address in a host-accessible space. That address is
+    /// looked up once, at construction: a runtime's lookup may throw (Vulkan's
+    /// after a device loss), and run() must not, so it never asks again.
     class block {
     public:
         // At least one byte, so an empty plan still has storage.
         explicit block(std::size_t bytes)
             : bytes_(bytes > 0 ? bytes : 1), h_(Space::template allocate<std::byte>(bytes_)) {
             if constexpr (host_accessible) {
-                assert(reinterpret_cast<std::uintptr_t>(host()) % plan_alignment == 0);  // S2
+                try {
+                    host_ = handles::address(h_);
+                } catch (...) {
+                    release();
+                    throw;
+                }
+                assert(reinterpret_cast<std::uintptr_t>(host_) % plan_alignment == 0);  // S2
             }
         }
         block(const block&) = delete;
         block& operator=(const block&) = delete;
-        block(block&& o) noexcept : bytes_(std::exchange(o.bytes_, 0)), h_(std::move(o.h_)) {}
+        block(block&& o) noexcept
+            : bytes_(std::exchange(o.bytes_, 0)), h_(std::move(o.h_)), host_(std::exchange(o.host_, nullptr)) {}
         block& operator=(block&& o) noexcept {
             if (this != &o) {
                 release();
                 bytes_ = std::exchange(o.bytes_, 0);
                 h_ = std::move(o.h_);
+                host_ = std::exchange(o.host_, nullptr);
             }
             return *this;
         }
@@ -301,7 +316,7 @@ private:
         std::byte* host() const noexcept
             requires host_accessible
         {
-            return handles::address(h_);
+            return host_;
         }
 
     private:
@@ -313,6 +328,7 @@ private:
         }
         std::size_t bytes_;
         typename handles::handle_type h_;
+        std::byte* host_ = nullptr;  ///< the first byte's address, in a host-accessible space
     };
 
     /// Aligned offset of each state, followed by the total. I5 bounds the
