@@ -16,13 +16,27 @@
 ///   s.run_rows(n);                      // n rows of a graph that embeds nothing (an encoder)
 ///   read(s.tensor(out));                // read the outputs
 ///
+/// Memory spaces
+/// -------------
+/// The arena and the states live in the session's memory space, one of
+/// MTL5's (#101): memory_space::host, the default, or a backend's
+/// shared<R>, pinned<R> or device<R>. A host-accessible space (host, shared,
+/// pinned) runs as above, the host kernels reading the arena in place. A
+/// device space's arena is not host memory: write() copies an input in and
+/// read() copies an output out, once each, and run() waits for the device
+/// kernels (#100), so a device session cannot run() yet. write() and read()
+/// work in every space.
+///
+///   session<memory_space::shared<runtime::cuda>> s{g};   // arena in managed memory
+///   s.write(in, x);  s.run({token, pos});  s.read(out, y);
+///
 /// Model
 /// -----
 ///   session
 ///     graph_  : const compute_graph* [non-owning; must outlive the session]
 ///     plan_   : memory_plan
-///     arena_  : unique_ptr<byte[]> [owned], plan_.arena_bytes, aligned to plan_alignment
-///     states_ : unique_ptr<byte[]> [owned], every state of *graph_, each at
+///     arena_  : block [owned], plan_.arena_bytes bytes in Space, aligned to plan_alignment
+///     states_ : block [owned], every state of *graph_ in Space, each at
 ///               state_offset_[s], aligned to plan_alignment; zeroed at construction
 ///
 /// Invariants
@@ -49,6 +63,9 @@
 #include <branes/synapse/kernels/gemm.hpp>
 
 #include <mtl/detail/thread_pool.hpp>
+#include <mtl/memory/copy.hpp>
+#include <mtl/memory/memory_space.hpp>
+#include <mtl/version.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -59,8 +76,15 @@
 #include <memory>
 #include <new>
 #include <span>
+#include <utility>
 #include <variant>
 #include <vector>
+
+// The memory spaces' allocation (memory_space::shared, device and pinned
+// allocate<T>) arrived in MTL5 5.28.0; checked here as well as in
+// cmake/deps.cmake, as kernels/dot.hpp does for its own requirement.
+static_assert(MTL5_VERSION_MAJOR > 5 || (MTL5_VERSION_MAJOR == 5 && MTL5_VERSION_MINOR >= 28),
+              "synapse's session requires MTL5 >= 5.28.0 (memory spaces that allocate)");
 
 namespace branes::synapse::graph {
 
@@ -79,8 +103,18 @@ struct batch {
     std::uint32_t pos = 0;
 };
 
+template <typename Space = mtl::memory_space::host>
 class session {
+    static_assert(mtl::MemorySpace<Space>, "session: Space must be one of MTL5's memory spaces");
+    static_assert(mtl::AllocatingMemorySpace<Space, std::byte>,
+                  "session: the arena is allocated, so Space needs an allocator (a device memory kind "
+                  "has one only where its runtime provides that kind)");
+
 public:
+    using memory_space = Space;
+    /// Whether the host may touch the arena: the host kernels then run in place.
+    static constexpr bool host_accessible = Space::host_accessible;
+
     /// Plans g and allocates the arena and the states.  Post: S1, S2, S3.
     ///
     /// threads: how many of MTL5's process-wide pool threads a run may use
@@ -88,8 +122,8 @@ public:
     /// never touches the pool; 0 means the whole pool. Results do not depend
     /// on it (D1).
     explicit session(const compute_graph& g, unsigned threads = 1)
-        : graph_(&g), plan_(plan(g)), arena_(allocate(plan_.arena_bytes)), state_offset_(state_offsets(g)),
-          states_(allocate(state_offset_.back())), threads_(team_size(threads)) {
+        : graph_(&g), plan_(plan(g)), arena_(plan_.arena_bytes), state_offset_(state_offsets(g)),
+          states_(state_offset_.back()), threads_(team_size(threads)) {
         assert(plan_is_valid(g, plan_));  // S1
         reset();
     }
@@ -104,9 +138,37 @@ public:
     /// The float storage of tensor t: rows(t) rows of size floats; a run of
     /// n tokens uses the first n rows of a batched tensor.
     ///   Pre: t is a non-scratch tensor of the graph.
-    std::span<float> tensor(tensor_id t) noexcept {
+    std::span<float> tensor(tensor_id t) noexcept
+        requires host_accessible
+    {
         assert(t < graph_->tensors().size() && graph_->tensors()[t].role != tensor_role::scratch);  // Pre
-        return {reinterpret_cast<float*>(arena_.get() + plan_.offset[t]), graph_->rows(t) * graph_->tensors()[t].size};
+        return {reinterpret_cast<float*>(arena_.host() + plan_.offset[t]), graph_->rows(t) * graph_->tensors()[t].size};
+    }
+
+    /// Copy x into the first x.size() floats of tensor t, in any space: a
+    /// copy to the device for a device space.
+    ///   Pre: t is a non-scratch tensor; x.size() <= rows(t) * size.
+    void write(tensor_id t, std::span<const float> x) noexcept(host_accessible) {
+        assert(fits(t, x.size()));  // Pre
+        if constexpr (host_accessible) {
+            std::copy(x.begin(), x.end(), tensor(t).begin());
+        } else {
+            mtl::detail::copy_between_spaces<mtl::memory_space::host, Space, std::byte>(
+                reinterpret_cast<const std::byte*>(x.data()), arena_.at(plan_.offset[t]), x.size_bytes());
+        }
+    }
+
+    /// Copy the first y.size() floats of tensor t into y, in any space.
+    ///   Pre: t is a non-scratch tensor; y.size() <= rows(t) * size.
+    void read(tensor_id t, std::span<float> y) const noexcept(host_accessible) {
+        assert(fits(t, y.size()));  // Pre
+        if constexpr (host_accessible) {
+            const auto* p = reinterpret_cast<const float*>(arena_.host() + plan_.offset[t]);
+            std::copy(p, p + y.size(), y.begin());
+        } else {
+            mtl::detail::copy_between_spaces<Space, mtl::memory_space::host, std::byte>(
+                arena_.at(plan_.offset[t]), reinterpret_cast<std::byte*>(y.data()), y.size_bytes());
+        }
     }
 
     const memory_plan& memory() const noexcept {
@@ -123,14 +185,26 @@ public:
         return state_offset_.back();
     }
 
-    /// Zero every state, as before the first run of a new sequence.
-    void reset() noexcept {
-        std::memset(states_.get(), 0, state_offset_.back());
+    /// Zero every state, as before the first run of a new sequence. In a
+    /// device space, by copies from a block of host zeros.
+    void reset() noexcept(host_accessible) {
+        if constexpr (host_accessible) {
+            std::memset(states_.host(), 0, state_offset_.back());
+        } else {
+            static constexpr std::size_t chunk = 64 * 1024;
+            static const std::vector<std::byte> zeros(chunk);
+            for (std::size_t i = 0; i < state_offset_.back(); i += chunk) {
+                mtl::detail::copy_between_spaces<mtl::memory_space::host, Space, std::byte>(
+                    zeros.data(), states_.at(i), std::min(chunk, state_offset_.back() - i));
+            }
+        }
     }
 
     /// Execute every node in order for one token.  Same as run(batch) with
     /// a single token.
-    [[nodiscard]] bool run(step s = {}) noexcept {
+    [[nodiscard]] bool run(step s = {}) noexcept
+        requires host_accessible
+    {
         return run(batch{std::span<const std::uint32_t>(&s.token, 1), s.pos});
     }
 
@@ -140,7 +214,9 @@ public:
     /// token_limit() (n = b.tokens.size()).
     ///   Pre: the inputs' first n rows have been written; positions
     ///   0..b.pos-1 of the current sequence have been run.
-    [[nodiscard]] bool run(batch b) noexcept {
+    [[nodiscard]] bool run(batch b) noexcept
+        requires host_accessible
+    {
         const std::size_t n = b.tokens.size();
         if (!accepts(n, b.pos)) {
             return false;
@@ -161,7 +237,9 @@ public:
     /// max_batch() (n == max_batch() if full_batch_only()) and n <=
     /// position_limit().
     ///   Pre: the inputs' first n rows have been written.
-    [[nodiscard]] bool run_rows(std::size_t n) noexcept {
+    [[nodiscard]] bool run_rows(std::size_t n) noexcept
+        requires host_accessible
+    {
         if (graph_->embeds() || !accepts(n, 0)) {
             return false;
         }
@@ -171,6 +249,11 @@ public:
     }
 
 private:
+    bool fits(tensor_id t, std::size_t floats) const noexcept {
+        return t < graph_->tensors().size() && graph_->tensors()[t].role != tensor_role::scratch &&
+               floats <= graph_->rows(t) * graph_->tensors()[t].size;
+    }
+
     bool accepts(std::size_t n, std::uint32_t pos) const noexcept {
         return n != 0 && n <= graph_->max_batch() && (!graph_->full_batch_only() || n == graph_->max_batch()) &&
                std::size_t{pos} + n <= graph_->position_limit();
@@ -179,22 +262,58 @@ private:
     void execute_all(std::size_t n) noexcept {
         n_ = n;
         for (const node& nd : graph_->nodes()) {
-            std::visit([this](const auto& op) { execute(op); }, nd);
+            std::visit([this](const auto& op) { this->execute(op); }, nd);
         }
     }
 
-    struct arena_deleter {
-        void operator()(std::byte* p) const noexcept {
-            ::operator delete[](p, std::align_val_t{plan_alignment});
+    using handles = mtl::detail::handle_traits<Space, std::byte>;
+
+    /// Bytes owned in Space, freed by the space. Its handle may not be a
+    /// pointer (a Metal or Vulkan buffer); at(i) names byte i, and host()
+    /// the first byte's address in a host-accessible space.
+    class block {
+    public:
+        // At least one byte, so an empty plan still has storage.
+        explicit block(std::size_t bytes)
+            : bytes_(bytes > 0 ? bytes : 1), h_(Space::template allocate<std::byte>(bytes_)) {
+            if constexpr (host_accessible) {
+                assert(reinterpret_cast<std::uintptr_t>(host()) % plan_alignment == 0);  // S2
+            }
         }
+        block(const block&) = delete;
+        block& operator=(const block&) = delete;
+        block(block&& o) noexcept : bytes_(std::exchange(o.bytes_, 0)), h_(std::move(o.h_)) {}
+        block& operator=(block&& o) noexcept {
+            if (this != &o) {
+                release();
+                bytes_ = std::exchange(o.bytes_, 0);
+                h_ = std::move(o.h_);
+            }
+            return *this;
+        }
+        ~block() {
+            release();
+        }
+
+        typename handles::handle_type at(std::size_t i) const {
+            return handles::offset(h_, i);
+        }
+        std::byte* host() const noexcept
+            requires host_accessible
+        {
+            return handles::address(h_);
+        }
+
+    private:
+        void release() noexcept {
+            if (bytes_ != 0) {  // 0: moved from, owns nothing
+                Space::template deallocate<std::byte>(h_, bytes_);
+                bytes_ = 0;
+            }
+        }
+        std::size_t bytes_;
+        typename handles::handle_type h_;
     };
-    using arena_ptr = std::unique_ptr<std::byte[], arena_deleter>;
-
-    static arena_ptr allocate(std::size_t bytes) {
-        // At least one byte, so an all-scratch-free empty plan still has storage.
-        auto* p = static_cast<std::byte*>(::operator new[](bytes > 0 ? bytes : 1, std::align_val_t{plan_alignment}));
-        return arena_ptr(p);
-    }
 
     /// Aligned offset of each state, followed by the total. I5 bounds the
     /// unaligned sum by max_graph_bytes; each state adds under plan_alignment
@@ -213,12 +332,12 @@ private:
 
     kernels::kv_layer cache(state_id c) noexcept {
         const state_desc& d = graph_->states()[c];
-        auto* k = reinterpret_cast<std::uint16_t*>(states_.get() + state_offset_[c]);
+        auto* k = reinterpret_cast<std::uint16_t*>(states_.host() + state_offset_[c]);
         return {k, k + d.max_ctx * d.n_kv_heads * d.head_dim, d.max_ctx, d.n_kv_heads, d.head_dim};
     }
 
     std::span<std::byte> bytes(tensor_id t) noexcept {
-        return {arena_.get() + plan_.offset[t], graph_->tensors()[t].bytes};
+        return {arena_.host() + plan_.offset[t], graph_->tensors()[t].bytes};
     }
 
     /// Rows of t this run uses: n / row_div if batched, else 1.
@@ -458,9 +577,9 @@ private:
 
     const compute_graph* graph_;
     memory_plan plan_;
-    arena_ptr arena_;
+    block arena_;
     std::vector<std::size_t> state_offset_;
-    arena_ptr states_;
+    block states_;
     unsigned threads_ = 1;
     batch batch_{};
     std::size_t n_ = 0;  ///< rows of the current run
