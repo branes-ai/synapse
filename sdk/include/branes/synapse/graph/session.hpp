@@ -27,6 +27,12 @@
 /// kernels (#100), so a device session cannot run() yet. write() and read()
 /// work in every space.
 ///
+/// The arena's host address is looked up once, at construction, so run()
+/// never asks a runtime that may throw. A device loss therefore ends the
+/// session: as MTL5 says of every pointer into a backend's memory, one taken
+/// before the loss must not be used after it, so destroy the session and
+/// build a new one once the runtime is available again.
+///
 ///   session<memory_space::shared<runtime::cuda>> s{g};   // arena in managed memory
 ///   s.write(in, x);  s.run({token, pos});  s.read(out, y);
 ///
