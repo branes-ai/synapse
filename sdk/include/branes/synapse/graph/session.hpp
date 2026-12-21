@@ -549,17 +549,17 @@ private:
     }
     void execute(const op_self_attention& o) noexcept {
         const std::size_t size = graph_->tensors()[o.q].size;
-        const std::size_t head_dim = size / o.n_heads;
+        const std::size_t per_head = size / o.n_heads;
         const std::span<std::byte> scratch = bytes(o.scratch);
         const std::span<float> all{reinterpret_cast<float*>(scratch.data()), scratch.size() / sizeof(float)};
         // Every head's K transposed, then one slot of scores per work unit.
-        const std::size_t head_keys = head_dim * kernels::self_attention_key_stride(n_);
+        const std::size_t head_keys = per_head * kernels::self_attention_key_stride(n_);
         const std::span<float> kt = all.first(o.n_heads * head_keys);
         const std::span<float> scores = all.subspan(kt.size());
         const std::size_t slot = kernels::self_attention_score_floats(n_);
         parallel(o.n_heads, 1, [&](std::size_t h0, std::size_t h1) {
             for (std::size_t h = h0; h < h1; ++h) {
-                kernels::self_attention_keys(active(o.k), n_, size, head_dim, h, kt.subspan(h * head_keys, head_keys));
+                kernels::self_attention_keys(active(o.k), n_, size, per_head, h, kt.subspan(h * head_keys, head_keys));
             }
         });
         // Work units are (head, block of queries), blocks whole query tiles
@@ -578,7 +578,7 @@ private:
                                           active(o.v),
                                           n_,
                                           size,
-                                          head_dim,
+                                          per_head,
                                           h,
                                           i0,
                                           i1,
