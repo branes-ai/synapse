@@ -170,8 +170,11 @@ Dependencies are pinned in [`cmake/deps.cmake`](cmake/deps.cmake) and resolved t
 | [Universal](https://github.com/stillwater-sc/universal) | Number systems (posit, cfloat, fixpnt) for the type-generic tests | Tests only |
 | [Catch2](https://github.com/catchorg/Catch2) v3 | Test framework | Tests only |
 | [Highway](https://github.com/google/highway) | SIMD backend for MTL5's kernels (Apache-2.0 / BSD-3) | Opt-in: `-DSYNAPSE_WITH_HIGHWAY=ON` |
+| A GPU toolkit: CUDA, ROCm, Metal (Apple) or the Vulkan SDK | Runs a session's nodes on the GPU, through MTL5's backend (MTL5 is then built, not only its headers) | Opt-in: `-DSYNAPSE_WITH_CUDA=ON`, `_HIP`, `_METAL` or `_VULKAN` |
 
 Highway selects its instruction set at compile time, so pair it with ISA flags: the `gcc-release-hwy` preset uses `-march=x86-64-v3 -maes -mpclmul` (AVX2; Highway's AVX2 target also requires AES and PCLMUL, and falls back to SSSE3 without them). Without Highway the kernels use MTL5's portable scalar path.
+
+With a GPU backend on, a session in that backend's memory (`session<mtl::memory_space::shared<mtl::runtime::cuda>>`, for one) runs each node MTL5 has a GPU operation for on the GPU (the matmuls with f32, Q8_0, Q4_K or Q6_K weights, the norms, softmax and the element-wise epilogues) and the others on the host; `sdk/include/branes/synapse/graph/gpu.hpp` lists them. `tests/sdk/graph_session_gpu.cpp` skips without a GPU; set `SYNAPSE_REQUIRE_GPU=1` to make that a failure. With Vulkan, Mesa's lavapipe runs it on the CPU: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
 
 To develop against local checkouts of the Stillwater sister projects (no network):
 
