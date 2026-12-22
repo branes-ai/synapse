@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/branes-ai/synapse/compare/v0.16.0...v0.17.0) (2026-12-22)
+
+
+### Features
+
+* **graph:** run a session's nodes on the GPU through MTL5's backends ([#104](https://github.com/branes-ai/synapse/issues/104)) ([adb0591](https://github.com/branes-ai/synapse/commit/adb0591f4d97e784636f5436ac45fc6ab5f29655))
+
 ## [0.16.0](https://github.com/branes-ai/synapse/compare/v0.15.12...v0.16.0) (2026-12-21)
 
 
