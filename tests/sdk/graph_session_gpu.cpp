@@ -357,8 +357,9 @@ void check_decoder(double tolerance) {
     const M m;
     session host{m.g};
     session<shared> sh{m.g};
-    CHECK(gpu_count(sh, m.g) > 0);
-    CHECK(gpu_count(sh, m.g) < m.g.nodes().size());
+    // Everything but embed, the two RoPEs and attention: the f32 and the GGML
+    // matmuls alike.
+    CHECK(gpu_count(sh, m.g) == m.g.nodes().size() - 4);
 
     const std::vector<std::uint32_t> prompt{3, 14, 15};
     for (int sequence = 0; sequence < 2; ++sequence) {
