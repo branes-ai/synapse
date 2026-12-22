@@ -57,8 +57,26 @@ endif()
 # -DSYNAPSE_SHOW_DEP_WARNINGS=ON --compile-no-warning-as-error.
 option(SYNAPSE_SHOW_DEP_WARNINGS "Treat MTL5/Universal headers as non-system (show their warnings)" OFF)
 
-set(SYNAPSE_MTL5_VERSION      5.29.0)
+set(SYNAPSE_MTL5_VERSION      5.30.0)
 set(SYNAPSE_UNIVERSAL_VERSION 5.11.0)
+
+# GPU backends (#100). Each turns on MTL5's backend of that name and links it:
+# the CUDA and HIP backends are header-only over the vendor toolkit, Metal and
+# Vulkan are libraries MTL5 builds. With any of them on, MTL5 is fetched as a
+# full CMake subproject (its own CMakeLists.txt, without its tests, examples
+# and benchmarks) instead of headers only, since only its build defines
+# MTL5::cuda, MTL5::hip, MTL5::metal and MTL5::vulkan.
+option(SYNAPSE_WITH_CUDA   "Run sessions' nodes on NVIDIA GPUs through MTL5's CUDA backend"   OFF)
+option(SYNAPSE_WITH_HIP    "Run sessions' nodes on AMD GPUs through MTL5's HIP backend"       OFF)
+option(SYNAPSE_WITH_METAL  "Run sessions' nodes on Apple GPUs through MTL5's Metal backend"   OFF)
+option(SYNAPSE_WITH_VULKAN "Run sessions' nodes on Vulkan GPUs through MTL5's Vulkan backend" OFF)
+set(SYNAPSE_GPU_BACKENDS "")
+foreach(_b CUDA HIP METAL VULKAN)
+    if(SYNAPSE_WITH_${_b})
+        string(TOLOWER ${_b} _lb)
+        list(APPEND SYNAPSE_GPU_BACKENDS ${_lb})
+    endif()
+endforeach()
 
 # An installed MTL5 must be at least the pinned version (MTL5's package is
 # SameMajorVersion-compatible, so any 5.x >= the pin is accepted). A target a
@@ -76,9 +94,29 @@ if(TARGET MTL5::mtl5)
 else()
     if(FETCHCONTENT_SOURCE_DIR_MTL5)
         message(STATUS "MTL5: using local checkout ${FETCHCONTENT_SOURCE_DIR_MTL5} (pin v${SYNAPSE_MTL5_VERSION} bypassed)")
+    elseif(SYNAPSE_GPU_BACKENDS)
+        message(STATUS "MTL5: fetching v${SYNAPSE_MTL5_VERSION} with its build, for the GPU backends: ${SYNAPSE_GPU_BACKENDS}")
     else()
         message(STATUS "MTL5: fetching v${SYNAPSE_MTL5_VERSION} headers")
     endif()
+endif()
+if(NOT TARGET MTL5::mtl5 AND SYNAPSE_GPU_BACKENDS)
+    set(MTL5_BUILD_TESTS      OFF CACHE BOOL "" FORCE)
+    set(MTL5_BUILD_EXAMPLES   OFF CACHE BOOL "" FORCE)
+    set(MTL5_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    foreach(_b CUDA HIP METAL VULKAN)
+        set(MTL5_WITH_${_b} ${SYNAPSE_WITH_${_b}} CACHE BOOL "" FORCE)
+    endforeach()
+    FetchContent_Declare(
+        mtl5
+        GIT_REPOSITORY https://github.com/stillwater-sc/mtl5.git
+        GIT_TAG        v${SYNAPSE_MTL5_VERSION}
+        GIT_SHALLOW    TRUE
+        SYSTEM
+    )
+    FetchContent_MakeAvailable(mtl5)
+endif()
+if(NOT TARGET MTL5::mtl5)
     FetchContent_Declare(
         mtl5
         GIT_REPOSITORY https://github.com/stillwater-sc/mtl5.git
@@ -140,8 +178,11 @@ if(SYNAPSE_WITH_HIGHWAY)
             SYSTEM
         )
         FetchContent_MakeAvailable(highway)
-        target_compile_definitions(mtl5 INTERFACE MTL5_HAS_HIGHWAY)
-        target_link_libraries(mtl5 INTERFACE hwy)
+        # Build interface only: with a GPU backend MTL5 is a full subproject
+        # whose mtl5 target is exported, and hwy (HWY_ENABLE_INSTALL OFF) is
+        # in no export set, which CMake would refuse. MTL5 does the same.
+        target_compile_definitions(mtl5 INTERFACE $<BUILD_INTERFACE:MTL5_HAS_HIGHWAY>)
+        target_link_libraries(mtl5 INTERFACE $<BUILD_INTERFACE:hwy>)
         message(STATUS "Highway: enabled for MTL5 (v1.4.0)")
     endif()
 endif()

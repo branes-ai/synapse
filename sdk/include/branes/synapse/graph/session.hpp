@@ -5,9 +5,9 @@
 /// A session plans its graph and allocates the arena and the graph's states
 /// (KV caches) once, at construction. run() then walks the nodes in order (a
 /// topological order, by I1) and dispatches each to its kernel, with every
-/// tensor at its planned offset. run() performs no allocation and cannot
-/// throw: the property that lets an inference step sit inside a real-time
-/// loop.
+/// tensor at its planned offset. In host memory, run() performs no
+/// allocation and cannot throw: the property that lets an inference step sit
+/// inside a real-time loop. (On a GPU, see below.)
 ///
 ///   session s{g};                       // plan + two allocations
 ///   copy(x, s.tensor(in));              // write the inputs
@@ -23,9 +23,24 @@
 /// shared<R>, pinned<R> or device<R>. A host-accessible space (host, shared,
 /// pinned) runs as above, the host kernels reading the arena in place. A
 /// device space's arena is not host memory: write() copies an input in and
-/// read() copies an output out, once each, and run() waits for the device
-/// kernels (#100), so a device session cannot run() yet. write() and read()
-/// work in every space.
+/// read() copies an output out, once each. write() and read() work in every
+/// space.
+///
+/// GPU nodes
+/// ---------
+/// When the space belongs to a linked MTL5 backend (SYNAPSE_WITH_CUDA, HIP,
+/// METAL or VULKAN; `gpu` below), run() runs each node MTL5 has a GPU
+/// operation for on the GPU, over the arena in place, and the others on the
+/// host (graph/gpu.hpp lists which; #100). Each GPU operation waits for its
+/// work, so a host node reads what the GPU wrote. In device memory every
+/// node must run on the GPU: construction throws std::invalid_argument
+/// otherwise. Without a backend, a device session cannot run().
+///
+/// A GPU session's run() can throw what MTL5's backend throws on a GPU error
+/// (std::runtime_error), and the GPU runtime may allocate; construction
+/// copies the GPU nodes' weights into the space, so it allocates for them.
+/// GPU results match the host's within each weight format's tolerance, not
+/// bit for bit (graph/gpu.hpp).
 ///
 /// The arena's host address is looked up once, at construction, so run()
 /// never asks a runtime that may throw. A device loss therefore ends the
@@ -62,6 +77,7 @@
 /// pixel_shuffle, which mix rows, so graphs with a pixel_shuffle accept only
 /// full runs (I9).
 
+#include <branes/synapse/graph/gpu.hpp>
 #include <branes/synapse/graph/graph.hpp>
 #include <branes/synapse/graph/planner.hpp>
 #include <branes/synapse/kernels/attention.hpp>
@@ -120,8 +136,15 @@ public:
     using memory_space = Space;
     /// Whether the host may touch the arena: the host kernels then run in place.
     static constexpr bool host_accessible = Space::host_accessible;
+    /// Whether run() runs nodes on a GPU: Space is a linked MTL5 backend's memory.
+    static constexpr bool gpu = detail::gpu_space_v<Space>;
+    /// Whether run() is available: the host can run the nodes in place, or the GPU runs them.
+    static constexpr bool runnable = host_accessible || gpu;
 
-    /// Plans g and allocates the arena and the states.  Post: S1, S2, S3.
+    /// Plans g and allocates the arena and the states, and for a GPU
+    /// session copies the GPU nodes' weights into the space.  Post: S1, S2, S3.
+    /// Throws std::invalid_argument for a GPU session in device memory whose
+    /// graph has a node with no GPU operation.
     ///
     /// threads: how many of MTL5's process-wide pool threads a run may use
     /// (the pool's size is MTL5_NUM_THREADS, read once). 1, the default,
@@ -132,6 +155,9 @@ public:
           states_(state_offset_.back()), threads_(team_size(threads)) {
         assert(plan_is_valid(g, plan_));  // S1
         reset();
+        if constexpr (gpu) {
+            gpu_ = detail::prepare_gpu<Space>(g, host_accessible);
+        }
     }
     /// The session keeps a pointer to its graph: a temporary would dangle.
     session(const compute_graph&&, unsigned = 1) = delete;
@@ -182,6 +208,17 @@ public:
         }
     }
 
+    /// Whether node i runs on the GPU (always false unless gpu).
+    ///   Pre: i < the graph's node count.
+    bool on_gpu(std::size_t i) const noexcept {
+        assert(i < graph_->nodes().size());  // Pre
+        if constexpr (gpu) {
+            return gpu_[i].on_gpu;
+        } else {
+            return false;
+        }
+    }
+
     const memory_plan& memory() const noexcept {
         return plan_;
     }
@@ -213,8 +250,8 @@ public:
 
     /// Execute every node in order for one token.  Same as run(batch) with
     /// a single token.
-    [[nodiscard]] bool run(step s = {}) noexcept
-        requires host_accessible
+    [[nodiscard]] bool run(step s = {}) noexcept(!gpu)
+        requires runnable
     {
         return run(batch{std::span<const std::uint32_t>(&s.token, 1), s.pos});
     }
@@ -225,8 +262,8 @@ public:
     /// token_limit() (n = b.tokens.size()).
     ///   Pre: the inputs' first n rows have been written; positions
     ///   0..b.pos-1 of the current sequence have been run.
-    [[nodiscard]] bool run(batch b) noexcept
-        requires host_accessible
+    [[nodiscard]] bool run(batch b) noexcept(!gpu)
+        requires runnable
     {
         const std::size_t n = b.tokens.size();
         if (!accepts(n, b.pos)) {
@@ -248,8 +285,8 @@ public:
     /// max_batch() (n == max_batch() if full_batch_only()) and n <=
     /// position_limit().
     ///   Pre: the inputs' first n rows have been written.
-    [[nodiscard]] bool run_rows(std::size_t n) noexcept
-        requires host_accessible
+    [[nodiscard]] bool run_rows(std::size_t n) noexcept(!gpu)
+        requires runnable
     {
         if (graph_->embeds() || !accepts(n, 0)) {
             return false;
@@ -270,10 +307,20 @@ private:
                std::size_t{pos} + n <= graph_->position_limit();
     }
 
-    void execute_all(std::size_t n) noexcept {
+    void execute_all(std::size_t n) noexcept(!gpu) {
         n_ = n;
-        for (const node& nd : graph_->nodes()) {
-            std::visit([this](const auto& op) { this->execute(op); }, nd);
+        const std::span<const node> nodes = graph_->nodes();
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if constexpr (gpu) {
+                if (gpu_[i].on_gpu) {
+                    std::visit([this, &g = gpu_[i]](const auto& op) { this->execute_gpu(op, g); }, nodes[i]);
+                    continue;
+                }
+            }
+            // A device session's nodes all run on the GPU (prepare_gpu).
+            if constexpr (host_accessible) {
+                std::visit([this](const auto& op) { this->execute(op); }, nodes[i]);
+            }
         }
     }
 
@@ -593,6 +640,123 @@ private:
             active(o.in), graph_->tensors()[o.in].size, o.grid_w, n_ / o.grid_w, o.scale, active(o.out));
     }
 
+    // -- GPU nodes (#100) -----------------------------------------------
+    // Each wraps the arena in MTL5 matrices over its handles (no allocation)
+    // and calls MTL5, which runs the operation on the backend and waits for
+    // it. prepare_gpu marks only the kinds below as GPU nodes.
+
+    template <typename Op>
+    void execute_gpu(const Op&, const detail::gpu_node<Space>&) noexcept {
+        assert(false && "execute_gpu: a host-only node");
+    }
+
+#if BRANES_SYNAPSE_HAS_GPU
+    using row_view = detail::gpu_matrix<Space, mtl::tag::row_major>;
+    using col_view = detail::gpu_matrix<Space, mtl::tag::col_major>;
+    using gpu_vec = detail::gpu_vector<Space>;
+    using float_handles = mtl::detail::handle_traits<Space, float>;
+
+    /// The handle of float i of tensor t.
+    typename float_handles::handle_type float_handle(tensor_id t, std::size_t i = 0) const {
+        return float_handles::offset(detail::retype<Space, float, std::byte>(arena_.at(plan_.offset[t])), i);
+    }
+    /// The rows of t this run uses, as a row-major rows(t) x size matrix.
+    row_view rows_of(tensor_id t) const {
+        return row_view(rows(t), graph_->tensors()[t].size, float_handle(t));
+    }
+    /// The same floats as the column-major size x rows(t) matrix (its transpose).
+    col_view cols_of(tensor_id t) const {
+        return col_view(graph_->tensors()[t].size, rows(t), float_handle(t));
+    }
+    /// The rows of `from` this run uses, copied into `to`; nothing if the
+    /// planner put them at one offset (an in-place node), which a buffer copy
+    /// must not be asked to do.
+    void copy_rows(tensor_id from, tensor_id to) {
+        if (plan_.offset[from] != plan_.offset[to]) {
+            mtl::detail::copy_between_spaces<Space, Space, std::byte>(arena_.at(plan_.offset[from]),
+                                                                      arena_.at(plan_.offset[to]),
+                                                                      rows(from) * graph_->tensors()[from].size *
+                                                                          sizeof(float));
+        }
+    }
+
+    void execute_gpu(const op_matmul& o, const detail::gpu_node<Space>& g) {
+        // out (n x m, row-major) = in (n x k) W^T, which is Y = W X for the
+        // column-major X = in^T (k x n) and Y = out^T (m x n).
+        const col_view x = cols_of(o.in);
+        col_view y = cols_of(o.out);
+        std::visit(
+            [&](const auto& w) {
+                using W = std::decay_t<decltype(w)>;
+                if constexpr (std::is_same_v<W, row_view>) {
+                    static_assert(mtl::interface::device::gemm_dispatches_v<void, W, col_view, col_view>,
+                                  "an f32 matmul must run on the GPU");
+                    mtl::mult(w, x, y);
+                } else if constexpr (!std::is_same_v<W, std::monostate>) {
+                    static_assert(mtl::interface::device::block_gemm_dispatches_v<W, col_view, col_view>,
+                                  "a block-quantized matmul must run on the GPU");
+                    mtl::mult(w, x, y);
+                }
+            },
+            g.w);
+    }
+    void execute_gpu(const op_add& o, const detail::gpu_node<Space>&) {
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, row_view>,
+                      "add must run on the GPU");
+        // out = first + second, with first the operand out already is, if
+        // either, so the copy into out overwrites no operand.
+        const tensor_id first = plan_.offset[o.out] == plan_.offset[o.b] ? o.b : o.a;
+        const tensor_id second = first == o.a ? o.b : o.a;
+        copy_rows(first, o.out);
+        row_view out = rows_of(o.out);
+        mtl::residual_add(out, rows_of(second));
+    }
+    void execute_gpu(const op_add_bias& o, const detail::gpu_node<Space>& g) {
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, gpu_vec, void>,
+                      "add_bias must run on the GPU");
+        copy_rows(o.in, o.out);
+        row_view out = rows_of(o.out);
+        mtl::bias_add(out, g.first);
+    }
+    void execute_gpu(const op_silu& o, const detail::gpu_node<Space>&) {
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>, "silu must run on the GPU");
+        copy_rows(o.in, o.out);
+        row_view out = rows_of(o.out);
+        mtl::silu(out);
+    }
+    void execute_gpu(const op_gelu& o, const detail::gpu_node<Space>&) {
+        static_assert(mtl::interface::device::epilogue_dispatches_v<row_view, void, void>, "gelu must run on the GPU");
+        copy_rows(o.in, o.out);
+        row_view out = rows_of(o.out);
+        mtl::gelu(out, mtl::gelu_approximation::tanh);
+    }
+    void execute_gpu(const op_softmax& o, const detail::gpu_node<Space>&) {
+        static_assert(mtl::interface::device::row_softmax_dispatches_v<row_view, row_view>,
+                      "softmax must run on the GPU");
+        row_view out = rows_of(o.out);
+        mtl::row_softmax(rows_of(o.in), out);
+    }
+    void execute_gpu(const op_rms_norm& o, const detail::gpu_node<Space>& g) {
+        static_assert(mtl::interface::device::row_norm_dispatches_v<row_view, gpu_vec, gpu_vec, row_view>,
+                      "rms_norm must run on the GPU");
+        row_view out = rows_of(o.out);
+        mtl::row_rms_norm(rows_of(o.in), g.first, out, o.eps);
+    }
+    void execute_gpu(const op_layer_norm& o, const detail::gpu_node<Space>& g) {
+        static_assert(mtl::interface::device::row_norm_dispatches_v<row_view, gpu_vec, gpu_vec, row_view>,
+                      "layer_norm must run on the GPU");
+        row_view out = rows_of(o.out);
+        mtl::row_layer_norm(rows_of(o.in), g.first, g.second, out, o.eps);
+    }
+    void execute_gpu(const op_last_row& o, const detail::gpu_node<Space>&) {
+        const std::size_t size = graph_->tensors()[o.in].size;
+        mtl::detail::copy_between_spaces<Space, Space, std::byte>(
+            arena_.at(plan_.offset[o.in] + (n_ - 1) * size * sizeof(float)),
+            arena_.at(plan_.offset[o.out]),
+            size * sizeof(float));
+    }
+#endif  // BRANES_SYNAPSE_HAS_GPU
+
     std::uint32_t position(std::size_t i) const noexcept {
         return batch_.pos + static_cast<std::uint32_t>(i);  // < position_limit, checked by run()
     }
@@ -605,6 +769,9 @@ private:
     unsigned threads_ = 1;
     batch batch_{};
     std::size_t n_ = 0;  ///< rows of the current run
+    /// Per node: whether it runs on the GPU, and its weights there. Empty
+    /// unless gpu.
+    std::vector<detail::gpu_node<Space>> gpu_;
 };
 
 }  // namespace branes::synapse::graph
