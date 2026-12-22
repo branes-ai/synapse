@@ -178,8 +178,11 @@ if(SYNAPSE_WITH_HIGHWAY)
             SYSTEM
         )
         FetchContent_MakeAvailable(highway)
-        target_compile_definitions(mtl5 INTERFACE MTL5_HAS_HIGHWAY)
-        target_link_libraries(mtl5 INTERFACE hwy)
+        # Build interface only: with a GPU backend MTL5 is a full subproject
+        # whose mtl5 target is exported, and hwy (HWY_ENABLE_INSTALL OFF) is
+        # in no export set, which CMake would refuse. MTL5 does the same.
+        target_compile_definitions(mtl5 INTERFACE $<BUILD_INTERFACE:MTL5_HAS_HIGHWAY>)
+        target_link_libraries(mtl5 INTERFACE $<BUILD_INTERFACE:hwy>)
         message(STATUS "Highway: enabled for MTL5 (v1.4.0)")
     endif()
 endif()
